@@ -14,8 +14,7 @@ WINDOW_SIZE = 500_000          # id range searched for very large tags
 BLOCKED = {"loli", "shota", "lolicon", "shotacon", "child", "toddler",
            "infant", "baby", "underage", "aged_down"}
 LOW_QUALITY = {"lowres", "jpeg_artifacts", "sketch", "unfinished",
-               "ai-generated", "ai-assisted", "bad_anatomy",
-               "bad_proportions", "bad_hands", "bad_feet"}
+               "bad_anatomy", "bad_proportions", "bad_hands", "bad_feet"}
 # ----------------------------------------------------------
 
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "280"))
