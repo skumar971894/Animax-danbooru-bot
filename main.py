@@ -1,12 +1,13 @@
 import os, sys, json, time, random, hashlib, subprocess, requests
 
 # ---------------- settings you can change ----------------
+MIN_GAP, MAX_GAP = 3600, 7200  # seconds between posts in one channel (1-2 h)
+GLOBAL_SPACING = 45            # min seconds between any two posts (all channels)
+QUIET = False                  # True = log only problems
 MIN_SCORE = 20                 # default quality; a route can set "min_score"
 SCORE_FLOOR = 8                # lowest score used if a category runs dry
 AUTO_RELAX = True              # lower the score if nothing usable is found
 MIN_SIDE = 900                 # skip images smaller than this (pixels)
-MIN_GAP, MAX_GAP = 1800, 3600    # seconds between posts in one channel
-STAGGER_START = True           # spread first posts over MAX_GAP seconds
 MAX_UPLOAD = 8_000_000         # bigger files use the smaller version
 WEBHOOK_NAME = ""              # optional webhook name override
 WINDOW_SIZE = 500_000          # id range searched for very large tags
@@ -39,13 +40,18 @@ AUTH = (LOGIN, API_KEY) if LOGIN and API_KEY else None
 
 SESSION = requests.Session()
 SESSION.headers["User-Agent"] = (
-    "github-actions:booru-to-discord:v2.1 (by skumar971894)")
+    "github-actions:booru-to-discord:v2.2 (by skumar971894)")
 _api = {"last": 0.0, "block": 0.0, "only": True, "max": 0}
+_last_post = {"t": 0.0}
 HEAVY = set()                  # tags too big for the random search
 
 
 def log(*a):
-    print(*a, flush=True)
+    msg = " ".join(str(x) for x in a)
+    if QUIET and not any(w in msg.lower() for w in (
+            "fail", "error", "reject", "not valid", "rate limit")):
+        return
+    print(msg, flush=True)
 
 
 # ---------------- saved state ----------------
@@ -79,7 +85,7 @@ def load_state():
         v.setdefault("next", 0)
         v.setdefault("posted", [])
     heavy = d.get("heavy") if isinstance(d.get("heavy"), list) else []
-    return {"h": h, "heavy": heavy}
+    return {"h": h, "heavy": heavy, "sched": d.get("sched")}
 
 
 def save_state(state):
@@ -118,10 +124,11 @@ def hook_key(url):
     return hashlib.sha256(url.encode()).hexdigest()[:16]
 
 
-def hook_state(state, url, delay):
+def hook_state(state, url):
     k = hook_key(url)
     if k not in state["h"]:
-        state["h"][k] = {"next": time.time() + delay, "posted": []}
+        state["h"][k] = {"next": time.time() + random.uniform(0, MIN_GAP),
+                         "posted": []}
     return state["h"][k]
 
 
@@ -329,9 +336,11 @@ def upload(hook, item_id, data, ext):
 def step_route(route, rt, state, now, stats):
     """Posts at most one image per channel. True if saved state changed."""
     tags = route["tags"]
-    hs = [hook_state(state, u, 0) for u in route["hooks"]]
+    hs = [hook_state(state, u) for u in route["hooks"]]
     if any(h["next"] > now for h in hs):
         return False
+    if time.time() - _last_post["t"] < GLOBAL_SPACING:
+        return False                       # too close to another post
     if not rt["queue"]:
         if now < rt["retry"]:
             return False
@@ -351,7 +360,9 @@ def step_route(route, rt, state, now, stats):
         return False
 
     # book the slot BEFORE any network work, so nothing can post twice
+    now = time.time()
     gap = random.uniform(MIN_GAP, MAX_GAP)
+    _last_post["t"] = now
     for h in hs:
         h["posted"].append(item["id"])
         del h["posted"][:-HOOK_POSTED_MAX]
@@ -368,7 +379,7 @@ def step_route(route, rt, state, now, stats):
         stats["errors"] += 1
         log(f"[{tags}] download failed for {item['id']}: {type(e).__name__}")
         for h in hs:
-            h["next"] = now + 30
+            h["next"] = now + 60
         return True
 
     sent = 0
@@ -394,7 +405,7 @@ def step_route(route, rt, state, now, stats):
     if sent:
         stats["posted"] += sent
         log(f"[{tags}] posted {item['id']} (score {item['score']}) to "
-            f"{sent} channel(s), next in about {int(gap)}s")
+            f"{sent} channel(s), next in about {int(gap / 60)} min")
     return True
 
 
@@ -409,16 +420,28 @@ def main():
     state = load_state()
     HEAVY.update(t for t in state.get("heavy", []) if isinstance(t, str))
 
-    n = len(routes)
+    # new gap settings -> give every channel a fresh random timer, once
+    sched = f"{MIN_GAP}-{MAX_GAP}"
+    resched = state.get("sched") != sched
     keep = set()
-    before = dict(state["h"])
-    for i, r in enumerate(routes):
-        delay = (i / n) * MAX_GAP if (STAGGER_START and n > 1) else 0
+    before = set(state["h"])
+    for r in routes:
         for u in r["hooks"]:
-            keep.add(hook_key(u))
-            hook_state(state, u, delay)
+            k = hook_key(u)
+            keep.add(k)
+            if k not in state["h"]:
+                state["h"][k] = {"next": 0, "posted": []}
+                new = True
+            else:
+                new = False
+            if new or resched:
+                state["h"][k]["next"] = time.time() + random.uniform(0, MIN_GAP)
     state["h"] = {k: v for k, v in state["h"].items() if k in keep}
-    dirty = set(state["h"]) != set(before)
+    state["sched"] = sched
+    dirty = resched or set(state["h"]) != before
+    if resched:
+        log(f"New timing {MIN_GAP}-{MAX_GAP}s: every channel got a fresh "
+            f"random start within the first {MIN_GAP // 60} min")
 
     rts = [{"queue": [], "score": r["min_score"], "retry": 0} for r in routes]
     stats = {"posted": 0, "errors": 0}
