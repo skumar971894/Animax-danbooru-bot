@@ -1,6 +1,8 @@
 import os, sys, json, time, random, hashlib, subprocess, requests
 
 # ---------------- settings you can change ----------------
+LINK_ONLY = True               # True = post a hidden link, False = upload the file
+LINK_USE_SAMPLE = False        # True = link the smaller sample image (loads faster)
 MIN_GAP, MAX_GAP = 3600, 7200  # seconds between posts in one channel (1-2 h)
 GLOBAL_SPACING = 45            # min seconds between any two posts (all channels)
 QUIET = False                  # True = log only problems
@@ -39,7 +41,7 @@ AUTH = (LOGIN, API_KEY) if LOGIN and API_KEY else None
 
 SESSION = requests.Session()
 SESSION.headers["User-Agent"] = (
-    "github-actions:booru-to-discord:v2.2 (by skumar971894)")
+    "github-actions:booru-to-discord:v2.4 (by skumar971894)")
 _api = {"last": 0.0, "block": 0.0, "only": True, "max": 0}
 _last_post = {"t": 0.0}
 HEAVY = set()                  # tags too big for the random search
@@ -332,6 +334,28 @@ def upload(hook, item_id, data, ext):
     return 429
 
 
+def post_link(hook, url):
+    """Sends a masked link with invisible text, so only the preview shows."""
+    payload = {"content": f"[\u200b]({url})"}
+    if WEBHOOK_NAME:
+        payload["username"] = WEBHOOK_NAME
+    for _ in range(3):
+        try:
+            r = SESSION.post(hook, json=payload, timeout=30)
+        except Exception as e:
+            log("upload error:", type(e).__name__)
+            return -1
+        if r.status_code == 429:
+            try:
+                wait = float(r.json().get("retry_after", 2))
+            except Exception:
+                wait = 2.0
+            time.sleep(min(wait, 20))
+            continue
+        return r.status_code
+    return 429
+
+
 def step_route(route, rt, state, now, stats):
     """Posts at most one image per channel. True if saved state changed."""
     tags = route["tags"]
@@ -339,7 +363,7 @@ def step_route(route, rt, state, now, stats):
     if any(h["next"] > now for h in hs):
         return False
     if time.time() - _last_post["t"] < GLOBAL_SPACING:
-        return False                       # too close to another post
+        return False
     if not rt["queue"]:
         if now < rt["retry"]:
             return False
@@ -368,27 +392,38 @@ def step_route(route, rt, state, now, stats):
         h["next"] = now + gap
 
     small = item["small"]
-    try:
-        url = small if (item["size"] > MAX_UPLOAD and small) else item["url"]
-        data = download(url)
-        if len(data) > MAX_UPLOAD and small and url != small:
-            url = small
+    data = None
+    if LINK_ONLY:
+        is_gif = ext_of(item["url"]) == "gif"
+        use_small = (small and not is_gif and
+                     (LINK_USE_SAMPLE or item["size"] > MAX_UPLOAD))
+        url = small if use_small else item["url"]
+    else:
+        try:
+            url = small if (item["size"] > MAX_UPLOAD and small) else item["url"]
             data = download(url)
-    except Exception as e:
-        stats["errors"] += 1
-        log(f"[{tags}] download failed for {item['id']}: {type(e).__name__}")
-        for h in hs:
-            h["next"] = now + 60
-        return True
+            if len(data) > MAX_UPLOAD and small and url != small:
+                url = small
+                data = download(url)
+        except Exception as e:
+            stats["errors"] += 1
+            log(f"[{tags}] download failed for {item['id']}: {type(e).__name__}")
+            for h in hs:
+                h["next"] = now + 60
+            return True
 
     sent = 0
     for hook, h in zip(route["hooks"], hs):
-        code = upload(hook, item["id"], data, ext_of(url))
-        if code == 413 and small and url != small:
-            try:
-                code = upload(hook, item["id"], download(small), ext_of(small))
-            except Exception:
-                pass
+        if LINK_ONLY:
+            code = post_link(hook, url)
+        else:
+            code = upload(hook, item["id"], data, ext_of(url))
+            if code == 413 and small and url != small:
+                try:
+                    code = upload(hook, item["id"], download(small),
+                                  ext_of(small))
+                except Exception:
+                    pass
         if code in (200, 204):
             sent += 1
         elif code in (401, 403, 404):
@@ -414,7 +449,8 @@ def main():
         log("No valid routes in ROUTES")
         return
     log("Using Danbooru", "with login" if AUTH else "anonymously",
-        f"| {len(routes)} categories")
+        f"| {len(routes)} categories | mode:",
+        "link" if LINK_ONLY else "upload")
     sync_state()
     state = load_state()
     HEAVY.update(t for t in state.get("heavy", []) if isinstance(t, str))
