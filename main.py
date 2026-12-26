@@ -3,7 +3,7 @@ import os, sys, json, time, random, hashlib, subprocess, requests
 # ---------------- settings you can change ----------------
 LINK_ONLY = True               # True = post a hidden link, False = upload the file
 LINK_USE_SAMPLE = False        # True = link the smaller sample image (loads faster)
-MIN_GAP, MAX_GAP = 3600, 7200  # seconds between posts in one channel (1-2 h)
+MIN_GAP, MAX_GAP = 60, 180     # seconds between posts in one channel (1-2 h)
 GLOBAL_SPACING = 45            # min seconds between any two posts (all channels)
 QUIET = False                  # True = log only problems
 MIN_SCORE = 20                 # default quality; a route can set "min_score"
